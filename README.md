@@ -1,6 +1,6 @@
 # Workout Overlay
 
-**Version 1.3.4** — DJI Osmo + Phone Videos + Zepp/Amazfit FIT on Linux
+**Version 1.3.5** — DJI Osmo + Phone Videos + Zepp/Amazfit FIT on Linux
 
 Overlay Amazfit / Zepp FIT telemetry onto action-camera video and stills.  
 Built for real outings: one workout FIT, many Osmo and phone clips (with phone video priority), photos taken between or **during** clips, optional hyperlapse, batch export with transitions, outdoor and **dive** panels.
