@@ -43,3 +43,6 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# End-to-end test fixture (generated from personal footage + GPS) and its outputs
+tests/e2e/fixture/

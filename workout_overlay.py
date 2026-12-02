@@ -735,6 +735,11 @@ def compress_silent_video(video_path, segments, factor, out_w=None, out_h=None, 
             os.remove(tmp_out)
 
 
+# Audio at or below this level is digital silence (hyperlapse tracks measure about
+# -91 dB); real 1x recordings always carry some mic/wind noise well above it.
+ABS_SILENCE_DB = -80.0
+
+
 def detect_speed_segments(video_path, threshold_db=None, min_segment_s=1.0, factor=15.0):
     if is_phone_video(video_path):
         dur = get_media_duration(video_path)
@@ -783,10 +788,15 @@ def detect_speed_segments(video_path, threshold_db=None, min_segment_s=1.0, fact
         leave_silence = threshold_db + 1.5
         print(f"Audio threshold: {threshold_db:.1f} dB  | silent factor={factor:g}x")
 
-        silent_state = bool(rms_db[0] < threshold_db)
+        silent_state = bool(rms_db[0] < threshold_db or rms_db[0] <= ABS_SILENCE_DB)
         raw = np.zeros(len(rms_db), dtype=bool)
         for i, val in enumerate(rms_db):
-            if silent_state:
+            if val <= ABS_SILENCE_DB:
+                # Near-digital silence is always silent. Without this, a clip that is
+                # ENTIRELY hyperlapse (silent track, no loud part to compare with) has
+                # p10 == p90 and was classified as 1x.
+                silent_state = True
+            elif silent_state:
                 if val > leave_silence:
                     silent_state = False
             else:
@@ -1467,6 +1477,9 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
 
     is_phone = is_phone_video(video_path)
     tmp_cleaned = []
+    # Alignment and display time zone need the ORIGINAL file's metadata
+    # (creation_time, DJI/Pixel file name); a compressed temp copy has neither.
+    source_video_path = video_path
 
     try:
         if is_phone:
@@ -1492,14 +1505,14 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
         elif offset_explicit:
             print(f"Alignment     : manual offset {extra_offset:.1f} s")
         elif auto_align:
-            auto = compute_auto_align_offset(video_path, start_time)
+            auto = compute_auto_align_offset(source_video_path, start_time)
             extra_offset = auto if auto is not None else 0.0
             if auto is None:
                 print("Alignment     : auto-align failed, using 0")
         else:
             print(f"Alignment     : auto-align disabled, offset {extra_offset:.1f} s")
 
-        offset_hours, offset_desc = resolve_display_offset_hours(video_path, time_mode, utc_offset)
+        offset_hours, offset_desc = resolve_display_offset_hours(source_video_path, time_mode, utc_offset)
         print(f"Display time   : {offset_desc}")
 
         eff_w, eff_h, _ = get_effective_video_dimensions(video_path)
