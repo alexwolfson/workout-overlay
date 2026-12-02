@@ -195,10 +195,59 @@ run_overlay.sh       # activates venv, forwards args
 run_debug_gui.sh     # activates venv, starts the GUI
 install_overlay.sh   # one-time setup
 requirements.txt
+tests/e2e/
+  make_fixture.py    # builds the condensed test fixture from real footage
+  run_e2e.py         # runs the CLI on it and checks the results (~10 s)
+  fitwriter.py       # minimal FIT writer for the synthetic FIT files
+  fixture/           # generated, git-ignored
 LICENSE              # MIT
 README.md
 .gitignore
 ```
+
+## End-to-end tests
+
+A quick end-to-end check runs the real CLI on a condensed fixture: about 20 seconds of
+short clips placed on a 100-second FIT. The whole run takes about 10 seconds, so you can
+use it to validate a change instead of rendering a full ride.
+
+```bash
+# one-time: build the fixture (~20 s) from a folder of real ride footage
+~/dashboard-env/bin/python tests/e2e/make_fixture.py [SOURCE_DIR]
+
+# run the checks (-v prints the full overlay log)
+~/dashboard-env/bin/python tests/e2e/run_e2e.py
+```
+
+`SOURCE_DIR` defaults to `~/Videos/VideoExperiments/DJI20261116_BikeRide`. It must contain:
+
+- DJI Osmo Action clips `…_0456_D.MP4` and `…_0457_D.MP4`
+- one Pixel `PXL_*.mp4` clip and one `PXL_*.jpg` photo
+- the ride's `.fit` file
+
+The script cuts short fragments, downscales them to 640x360 and gives them synthetic
+timestamps, so every case lands at a known point on the FIT. The fixture is git-ignored
+because it contains personal footage and GPS.
+
+**Batch** (`--batch … --keep-camera-audio`):
+
+| Case | Checked |
+|------|---------|
+| Native hyperlapse with a silent track, followed by speech | 15× / 1× mapping; clip starts before the FIT, so the panel shows `--` |
+| Hyperlapse with no audio track | 15× mapping |
+| Hyperlapse with a digitally silent track | 15× mapping |
+| Photo that falls inside a clip | Clip is split around the photo |
+| Standalone photo | Placed in order |
+| Vertical phone clip that overlaps a camera clip | Camera clip is carved; camera audio is routed onto the phone with a 1 s delay |
+| 59.94 fps 4:3 clip with `segments.json` speedup/cut markers | Project fps is 60; clip is letterboxed to 16:9 |
+| `segments.json` `offset_s` and `photo_seconds` | Both are applied |
+| Output | Size, fps, duration, audio/video length, no leftover temp files |
+
+**Single clip** (`--compress-silent`, dive FIT): auto-align, dive panel auto-detection,
+FIT time kept 1:1 while the quiet pause is compressed, and the output duration.
+
+The script prints PASS/FAIL per check and exits non-zero on any failure. Renders go to
+`tests/e2e/fixture/out/`, and ffmpeg's own output goes to `fixture/out/ffmpeg_stderr.log`.
 
 ## Scope
 
@@ -232,7 +281,7 @@ Ordered for stability first (CLI before GUI):
 
 - Keep media and personal FIT/video files out of git (see `.gitignore`).
 - Prefer small PRs: one profile, one bugfix, or docs.
-- Test on a short clip before a full batch.
+- Run `tests/e2e/run_e2e.py` before a full batch (see [End-to-end tests](#end-to-end-tests)).
 - For new cameras, implement start-time detection first; full telemetry-from-camera is optional.
 
 
