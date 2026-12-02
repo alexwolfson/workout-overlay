@@ -13,16 +13,15 @@ Batch (one FIT + MP4s and/or photos):
 import argparse
 import json
 import os
-import time
-import time
 import re
+import shutil
 import subprocess
+import time
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import cv2
-import librosa
 import numpy as np
 from fitparse import FitFile
 from PIL import Image, ImageDraw, ImageFont, ExifTags
@@ -216,6 +215,13 @@ def parse_pixel_filename_utc(video_path):
         return None
 
 
+PHONE_ONLY_TAGS = {"com.android.version", "com.android.manufacturer", "com.apple.quicktime.make"}
+PHONE_BRANDS = (
+    "apple", "google", "samsung", "xiaomi", "redmi", "poco", "oneplus", "huawei",
+    "honor", "oppo", "vivo", "realme", "motorola", "nothing", "nokia", "asus", "fairphone",
+)
+
+
 def is_phone_video(video_path):
     """
     Detect whether video is a phone recording by filename prefix (PXL_, IMG_)
@@ -228,7 +234,8 @@ def is_phone_video(video_path):
         return True
     cmd = [
         "ffprobe", "-v", "quiet",
-        "-show_entries", "format_tags=com.android.manufacturer,com.apple.quicktime.make,make,manufacturer",
+        "-show_entries",
+        "format_tags=com.android.version,com.android.manufacturer,com.apple.quicktime.make,make,manufacturer",
         "-of", "default=noprint_wrappers=1",
         video_path,
     ]
@@ -236,10 +243,22 @@ def is_phone_video(video_path):
         out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
         for line in out.splitlines():
             line = line.strip()
-            if "=" in line:
-                val = line.split("=", 1)[1].strip()
-                if val:
-                    return True
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip().lower()
+            if key.startswith("tag:"):
+                key = key[4:]
+            val = val.strip().lower()
+            if not val:
+                continue
+            # Tags only Android / iOS phones write: any value means phone
+            if key in PHONE_ONLY_TAGS:
+                return True
+            # Generic make/manufacturer: action cameras write these too (DJI, GoPro, ...),
+            # so only a known phone brand counts
+            if any(val.startswith(brand) for brand in PHONE_BRANDS):
+                return True
     except Exception:
         pass
     return False
@@ -476,12 +495,15 @@ def normalize_phone_video_clip(
     src_video_path, dst_video_path, out_w, out_h, fps,
     phone_vertical="blur", t0=0.0, t1=None,
     cam_audio_source=None, cam_audio_t0=None, cam_audio_t1=None,
+    cam_audio_delay=0.0,
 ):
     """
     Normalize phone video clip (or slice [t0, t1]) to project resolution, CFR,
     yuv420p, and SAR=1 so concat never drifts or fails on VFR phone footage.
     If vertical (9:16), centers over blurred (-0.12 brightness) or black 16:9 background.
-    If cam_audio_source provided, routes external action-camera audio.
+    If cam_audio_source provided, routes external action-camera audio: the camera
+    range [cam_audio_t0, cam_audio_t1] starts cam_audio_delay seconds into the slice,
+    and any part of the slice the camera did not cover is silent.
     Applies 20ms (0.02s) audio fade-in / fade-out at segment boundaries.
     """
     total_dur = get_media_duration(src_video_path)
@@ -531,8 +553,14 @@ def normalize_phone_video_clip(
     if use_cam_audio:
         cam_t0_val = max(0.0, float(cam_audio_t0))
         cam_t1_val = max(cam_t0_val + 0.01, float(cam_audio_t1))
-        cmd.extend(["-ss", f"{cam_t0_val:.6f}", "-to", f"{cam_t1_val:.6f}", "-i", cam_audio_source])
-        filter_complex = f"{vf};[1:a]{af_fade}"
+        cmd.extend(["-ss", f"{cam_t0_val:.6f}", "-t", f"{cam_t1_val - cam_t0_val:.6f}", "-i", cam_audio_source])
+        delay_ms = max(0, int(round(float(cam_audio_delay or 0.0) * 1000)))
+        # Place camera audio at its true offset, pad/trim to exactly the slice length
+        cam_af = (
+            f"[1:a]asetpts=PTS-STARTPTS,adelay={delay_ms}:all=1,"
+            f"apad,atrim=end={slice_dur:.6f},asetpts=PTS-STARTPTS,"
+        )
+        filter_complex = f"{vf};{cam_af}{af_fade}"
     else:
         if has_audio_stream(src_video_path):
             filter_complex = f"{vf};[0:a]{af_fade}"
@@ -649,7 +677,10 @@ def load_segments_json(folder):
 
 
 def compress_silent_video(video_path, segments, factor, out_w=None, out_h=None, fps=None):
-    norm_segs = [(seg[0], seg[1], seg[2], seg[3] if len(seg) > 3 else seg[2]) for seg in segments]
+    # 4th value = real-world seconds the segment covers. segments.json markers
+    # supply it explicitly; plain (start, end, speed) segments come from
+    # --compress-silent on 1x footage, where every source second is one real second.
+    norm_segs = [(seg[0], seg[1], seg[2], seg[3] if len(seg) > 3 else (seg[1] - seg[0])) for seg in segments]
     has_silent = any((sp > 1.0 or sp == 0.0) for _, _, sp, _ in norm_segs)
     if not has_silent or factor <= 1.0:
         return video_path, segments, False
@@ -660,7 +691,8 @@ def compress_silent_video(video_path, segments, factor, out_w=None, out_h=None, 
     seg_dir = tempfile.mkdtemp(prefix="comp_segs_")
     tmp_out = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
     seg_files, new_segments, cur_comp_t = [], [], 0.0
-    valid_segs = [(s, e, sp, tsp) for s, e, sp, tsp in norm_segs if (e - s) > 0.05]
+    succeeded = False
+    valid_segs =[(s, e, sp, tsp) for s, e, sp, tsp in norm_segs if (e - s) > 0.05]
     print(f"Compressing marked speedup sections ({len(valid_segs)} segments sequentially)...")
     try:
         for i, (s, e, sp, tsp) in enumerate(valid_segs):
@@ -695,17 +727,12 @@ def compress_silent_video(video_path, segments, factor, out_w=None, out_h=None, 
                 lf.write("file '" + safe_sf + "'" + chr(10))
         subprocess.run(["ffmpeg", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_txt, "-c", "copy", tmp_out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         print(f"Compressed marked video: {get_media_duration(video_path):.1f}s -> {cur_comp_t:.1f}s")
+        succeeded = True
         return tmp_out, new_segments, True
     finally:
-        for sf in seg_files:
-            if os.path.exists(sf):
-                os.remove(sf)
-        if os.path.exists(os.path.join(seg_dir, "list.txt")):
-            os.remove(os.path.join(seg_dir, "list.txt"))
-        try:
-            os.rmdir(seg_dir)
-        except OSError:
-            pass
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        if not succeeded and os.path.exists(tmp_out):
+            os.remove(tmp_out)
 
 
 def detect_speed_segments(video_path, threshold_db=None, min_segment_s=1.0, factor=15.0):
@@ -713,6 +740,12 @@ def detect_speed_segments(video_path, threshold_db=None, min_segment_s=1.0, fact
         dur = get_media_duration(video_path)
         print(f"Phone video ({os.path.basename(video_path)}): locked to 1x speed ({dur:.2f}s)")
         return [(0.0, dur, 1.0)]
+    if not has_audio_stream(video_path):
+        # No audio track (e.g. in-camera hyperlapse): the whole clip counts as silent.
+        dur = get_media_duration(video_path)
+        print(f"No audio track in {os.path.basename(video_path)}: treating whole clip as silent "
+              f"({factor:g}x, {dur:.2f}s)")
+        return [(0.0, dur, factor)]
     print("Analyzing audio for hyperlapse / 1x sections...")
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp_wav = tmp.name
@@ -729,6 +762,10 @@ def detect_speed_segments(video_path, threshold_db=None, min_segment_s=1.0, fact
             n_frames = wf.getnframes()
             raw_bytes = wf.readframes(n_frames)
         samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if sr <= 0 or len(samples) < 512:
+            dur = get_media_duration(video_path)
+            print(f"Audio track too short to analyze: treating whole clip as silent ({factor:g}x, {dur:.2f}s)")
+            return [(0.0, dur, factor)]
         duration = float(len(samples)) / float(sr) if sr > 0 else 0.0
         hop = 512
         n_hops = max(1, len(samples) // hop)
@@ -1055,19 +1092,78 @@ def _build_record_arrays(records, start_time, immersions=None):
     }
 
 
+SAMPLE_KEYS = (
+    "speed", "hr", "elev", "dist", "depth", "max_depth", "temp",
+    "ndl", "tts", "ascent", "cns", "dive_num", "dive_time",
+)
+# Moments further than this outside the FIT recording show "--" instead of
+# repeating the first/last sample.
+FIT_EDGE_TOLERANCE_S = 2.0
+
+_TIMELINE_CACHE = {"records": None, "start_time": None, "gps_points": None, "value": None}
+
+
+def _get_timeline(records, start_time, gps_points):
+    """Record + GPS arrays, built once per (records, start_time, gps_points) and cached.
+    The GUI calls lookup_at_real_t on every scrub/frame, so rebuilding (including
+    dive detection) each time was the main slowdown."""
+    c = _TIMELINE_CACHE
+    if (c["value"] is not None and c["records"] is records
+            and c["start_time"] == start_time and c["gps_points"] is gps_points):
+        return c["value"]
+    rec = _build_record_arrays(records, start_time)
+    gps = gps_points or []
+    value = {
+        "rec": rec,
+        "gps_times": np.array([(p[2] - start_time).total_seconds() for p in gps]),
+        "gps_lat": np.array([p[0] for p in gps]),
+        "gps_lon": np.array([p[1] for p in gps]),
+    }
+    c.update(records=records, start_time=start_time, gps_points=gps_points, value=value)
+    return value
+
+
+def _nearest_idx(sorted_times, t):
+    """Index of the value in an ascending array closest to t (binary search)."""
+    i = int(np.searchsorted(sorted_times, t))
+    if i <= 0:
+        return 0
+    if i >= len(sorted_times):
+        return len(sorted_times) - 1
+    return i - 1 if (t - sorted_times[i - 1]) <= (sorted_times[i] - t) else i
+
+
+def _sample_at(tl, start_time, real_t):
+    """All panel values at real_t (seconds from FIT start); NaN outside the recording."""
+    rec = tl["rec"]
+    times = rec["times"]
+    out = {"lat": np.nan, "lon": np.nan}
+    if real_t < times[0] - FIT_EDGE_TOLERANCE_S or real_t > times[-1] + FIT_EDGE_TOLERANCE_S:
+        for key in SAMPLE_KEYS:
+            out[key] = np.nan
+        # Clock still shows the true wall time even when there is no telemetry
+        out["ts"] = start_time + timedelta(seconds=float(real_t))
+        return out
+    idx = _nearest_idx(times, real_t)
+    for key in SAMPLE_KEYS:
+        out[key] = rec[key][idx]
+    out["ts"] = rec["ts"][idx]
+    if len(tl["gps_times"]) > 0:
+        gidx = _nearest_idx(tl["gps_times"], real_t)
+        out["lat"] = tl["gps_lat"][gidx]
+        out["lon"] = tl["gps_lon"][gidx]
+    return out
+
+
 def precompute_data(records, start_time, gps_points, video_to_real, duration, extra_offset, step=0.20):
     print("Precomputing dashboard data...")
     times = np.arange(0, duration + step, step)
     n = len(times)
-    arrays = {k: np.full(n, np.nan) for k in (
-        "speed", "hr", "elev", "dist", "lat", "lon",
-        "depth", "max_depth", "temp", "ndl", "tts", "ascent", "cns",
-        "dive_num", "dive_time",
-    )}
+    arrays = {k: np.full(n, np.nan) for k in SAMPLE_KEYS + ("lat", "lon")}
     clock = []
 
-    rec = _build_record_arrays(records, start_time)
-    immersions = rec.get("immersions") or []
+    tl = _get_timeline(records, start_time, gps_points)
+    immersions = tl["rec"].get("immersions") or []
     if immersions:
         print(f"Dive immersions detected: {len(immersions)}")
         for im in immersions:
@@ -1075,54 +1171,27 @@ def precompute_data(records, start_time, gps_points, video_to_real, duration, ex
                 f"  #{im['num']}  {im['start_s']:.1f}→{im['end_s']:.1f}s  "
                 f"({im['end_s'] - im['start_s']:.0f}s)  max={im['max_depth']:.1f}m"
             )
-    gps_times = np.array([(p[2] - start_time).total_seconds() for p in gps_points]) if gps_points else np.array([])
-    gps_lat = np.array([p[0] for p in gps_points]) if gps_points else np.array([])
-    gps_lon = np.array([p[1] for p in gps_points]) if gps_points else np.array([])
 
+    fit_t0 = tl["rec"]["times"][0] - FIT_EDGE_TOLERANCE_S
+    fit_t1 = tl["rec"]["times"][-1] + FIT_EDGE_TOLERANCE_S
+    n_outside = 0
     for i, t in enumerate(times):
         real_t = video_to_real(t) + extra_offset
-        idx = int(np.argmin(np.abs(rec["times"] - real_t)))
-        for key in (
-            "speed", "hr", "elev", "dist", "depth", "max_depth", "temp",
-            "ndl", "tts", "ascent", "cns", "dive_num", "dive_time",
-        ):
-            arrays[key][i] = rec[key][idx]
-        clock.append(rec["ts"][idx])
-        if len(gps_times) > 0:
-            gidx = int(np.argmin(np.abs(gps_times - real_t)))
-            arrays["lat"][i] = gps_lat[gidx]
-            arrays["lon"][i] = gps_lon[gidx]
+        s = _sample_at(tl, start_time, real_t)
+        for key in SAMPLE_KEYS + ("lat", "lon"):
+            arrays[key][i] = s[key]
+        clock.append(s["ts"])
+        if not (fit_t0 <= real_t <= fit_t1):
+            n_outside += 1
 
+    if n_outside:
+        print(f"Note: {n_outside * step:.1f}s of this clip is outside the FIT recording (panel shows --)")
     print(f"Precomputed {n} points\n")
     return times, arrays, clock
 
 
 def lookup_at_real_t(records, start_time, gps_points, real_t):
-    rec = _build_record_arrays(records, start_time)
-    idx = int(np.argmin(np.abs(rec["times"] - real_t)))
-    lat = lon = np.nan
-    if gps_points:
-        gps_times = np.array([(p[2] - start_time).total_seconds() for p in gps_points])
-        gidx = int(np.argmin(np.abs(gps_times - real_t)))
-        lat, lon = gps_points[gidx][0], gps_points[gidx][1]
-    return {
-        "speed": rec["speed"][idx],
-        "hr": rec["hr"][idx],
-        "elev": rec["elev"][idx],
-        "dist": rec["dist"][idx],
-        "depth": rec["depth"][idx],
-        "max_depth": rec["max_depth"][idx],
-        "temp": rec["temp"][idx],
-        "ndl": rec["ndl"][idx],
-        "tts": rec["tts"][idx],
-        "ascent": rec["ascent"][idx],
-        "cns": rec["cns"][idx],
-        "dive_num": rec["dive_num"][idx],
-        "dive_time": rec["dive_time"][idx],
-        "lat": lat,
-        "lon": lon,
-        "ts": rec["ts"][idx],
-    }
+    return _sample_at(_get_timeline(records, start_time, gps_points), start_time, real_t)
 
 
 # ============================================================
@@ -1355,6 +1424,20 @@ def fit_image_to_canvas(photo_path, out_w, out_h):
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
+def fit_frame_to_size(frame, out_w, out_h):
+    """Scale a BGR frame to out_w x out_h; letterbox with black if aspect differs."""
+    ih, iw = frame.shape[:2]
+    scale = min(out_w / iw, out_h / ih)
+    nw, nh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
+    if abs(nw - out_w) <= 2 and abs(nh - out_h) <= 2:
+        return cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+    resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas = np.zeros((out_h, out_w, 3), dtype=frame.dtype)
+    x, y = (out_w - nw) // 2, (out_h - nh) // 2
+    canvas[y:y + nh, x:x + nw] = resized
+    return canvas
+
+
 def ImageOps_exif_transpose(img):
     from PIL import ImageOps
     return ImageOps.exif_transpose(img)
@@ -1371,8 +1454,12 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
                    segments=None, fixed_offset=None, sport=None,
                    phone_vertical="blur", compress_silent=False,
                    cam_audio_source=None, cam_audio_t0=None, cam_audio_t1=None,
-                   target_fps=None):
-    """Render overlay for a full video or a [file_t_start, file_t_end) slice."""
+                   target_fps=None, target_size=None):
+    """Render overlay for a full video or a [file_t_start, file_t_end) slice.
+
+    target_size=(w, h): force this output frame size (letterboxed if the aspect
+    ratio differs) so batch clips from different cameras can be joined.
+    """
     if records is None or start_time is None or gps_points is None:
         records, start_time, gps_points = parse_fit(fit_path)
     sport = detect_sport(records, forced=sport, fit_path=fit_path)
@@ -1442,8 +1529,12 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video: {video_path}")
 
+        # Frame timing and the intermediate overlay file always use the SOURCE fps
+        # (every decoded frame is written once). Conversion to the project
+        # target_fps happens in the final ffmpeg encode via the fps filter.
         src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        fps = float(target_fps) if target_fps else src_fps
+        fps = src_fps
+        out_fps_filter = f"fps={float(target_fps):.6f}" if target_fps else ""
         src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -1455,7 +1546,9 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
         if t1 <= t0 + 0.05:
             raise RuntimeError(f"Empty video slice {t0:.2f}-{t1:.2f}s in {video_path}")
 
-        if preview:
+        if target_size:
+            out_w, out_h = int(target_size[0]), int(target_size[1])
+        elif preview:
             out_h = 1080
             out_w = int(src_w * (out_h / src_h))
             if out_w % 2:
@@ -1467,7 +1560,8 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
         slice_note = ""
         if t0 > 0.01 or t1 < duration - 0.01:
             slice_note = f" | slice {t0:.2f}-{t1:.2f}s"
-        print(f"Video: {duration:.1f}s | src {src_w}x{src_h} | out {out_w}x{out_h} | {fps:.3f} fps{slice_note}")
+        fps_note = f" → {float(target_fps):.3f} fps" if target_fps else ""
+        print(f"Video: {duration:.1f}s | src {src_w}x{src_h} | out {out_w}x{out_h} | {fps:.3f} fps{fps_note}{slice_note}")
 
         times, arrays, clock = precompute_data(
             records, start_time, gps_points, video_to_real,
@@ -1476,6 +1570,7 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
         fonts = load_fonts(out_w)
 
         tmp_video = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        tmp_cleaned.append(tmp_video)  # removed in finally, also on errors
         writer = cv2.VideoWriter(tmp_video, cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_w, out_h))
         if not writer.isOpened():
             raise RuntimeError("Could not open VideoWriter")
@@ -1505,8 +1600,8 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
             if t >= t1:
                 break
 
-            if preview and (frame.shape[1] != out_w or frame.shape[0] != out_h):
-                frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            if frame.shape[1] != out_w or frame.shape[0] != out_h:
+                frame = fit_frame_to_size(frame, out_w, out_h)
 
             idx = int(round(t / step))
             idx = max(0, min(idx, len(times) - 1))
@@ -1547,26 +1642,29 @@ def create_overlay(video_path, fit_path, output_path, extra_offset=0.0,
         dur = t1 - t0
         fade_dur = min(0.02, dur / 2.0)
         has_audio = has_audio_stream(video_path)
+        v_pre, v_suf, v_cod = video_encode_params()
+        vf = ",".join(x for x in (out_fps_filter, v_suf.lstrip(",")) if x)
+        vf_args = ["-vf", vf] if vf else []
         if has_audio:
             af = (
                 f"asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,"
                 f"afade=t=in:st=0:d={fade_dur:.3f},afade=t=out:st={max(0.0, dur - fade_dur):.3f}:d={fade_dur:.3f}"
             )
-            v_pre, v_suf, v_cod = video_encode_params()
+            # tmp_video already holds only the [t0, t1) slice starting at 0, so the
+            # seek must apply to the audio INPUT only (input options before its -i).
             cmd = ["ffmpeg", "-y"] + v_pre + [
-                "-i", tmp_video, "-i", video_path,
-                "-ss", f"{t0:.6f}", "-to", f"{t1:.6f}",
+                "-i", tmp_video,
+                "-ss", f"{t0:.6f}", "-t", f"{dur:.6f}", "-i", video_path,
                 "-map", "0:v:0", "-map", "1:a:0",
-            ] + (["-vf", v_suf.lstrip(",")] if v_suf else []) + [
+            ] + vf_args + [
                 "-af", af,
             ] + v_cod + ["-video_track_timescale", "90000", "-c:a", "aac", "-shortest", output_path]
         else:
             af = f"afade=t=in:st=0:d={fade_dur:.3f},afade=t=out:st={dur - fade_dur:.3f}:d={fade_dur:.3f}"
-            v_pre, v_suf, v_cod = video_encode_params()
             cmd = ["ffmpeg", "-y"] + v_pre + [
                 "-i", tmp_video,
                 "-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate=48000:d={dur:.6f}",
-            ] + (["-vf", v_suf.lstrip(",")] if v_suf else []) + [
+            ] + vf_args + [
                 "-af", af,
             ] + v_cod + ["-video_track_timescale", "90000", "-c:a", "aac", "-shortest", output_path]
         subprocess.run(cmd, check=True)
@@ -1605,26 +1703,29 @@ def create_photo_clip(photo_path, output_path, records, start_time, gps_points,
 
     n_frames = max(1, int(round(photo_seconds * fps)))
     tmp_video = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
-    writer = cv2.VideoWriter(tmp_video, cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_w, out_h))
-    if not writer.isOpened():
-        raise RuntimeError("Could not open VideoWriter for photo")
-    for _ in range(n_frames):
-        writer.write(frame)
-    writer.release()
+    try:
+        writer = cv2.VideoWriter(tmp_video, cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_w, out_h))
+        if not writer.isOpened():
+            raise RuntimeError("Could not open VideoWriter for photo")
+        for _ in range(n_frames):
+            writer.write(frame)
+        writer.release()
 
-    # silent audio track with 20ms fade so concat with video clips is happier
-    dur_f = float(photo_seconds)
-    fade_dur = min(0.02, dur_f / 2.0)
-    af = f"afade=t=in:st=0:d={fade_dur:.3f},afade=t=out:st={dur_f - fade_dur:.3f}:d={fade_dur:.3f}"
-    v_pre, v_suf, v_cod = video_encode_params()
-    cmd = ["ffmpeg", "-y"] + v_pre + [
-        "-i", tmp_video,
-        "-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate=48000:d={dur_f:.6f}",
-    ] + (["-vf", v_suf.lstrip(",")] if v_suf else []) + [
-        "-af", af,
-    ] + v_cod + ["-video_track_timescale", "90000", "-c:a", "aac", "-shortest", output_path]
-    subprocess.run(cmd, check=True)
-    os.remove(tmp_video)
+        # silent audio track with 20ms fade so concat with video clips is happier
+        dur_f = float(photo_seconds)
+        fade_dur = min(0.02, dur_f / 2.0)
+        af = f"afade=t=in:st=0:d={fade_dur:.3f},afade=t=out:st={dur_f - fade_dur:.3f}:d={fade_dur:.3f}"
+        v_pre, v_suf, v_cod = video_encode_params()
+        cmd = ["ffmpeg", "-y"] + v_pre + [
+            "-i", tmp_video,
+            "-f", "lavfi", "-i", f"anullsrc=channel_layout=stereo:sample_rate=48000:d={dur_f:.6f}",
+        ] + (["-vf", v_suf.lstrip(",")] if v_suf else []) + [
+            "-af", af,
+        ] + v_cod + ["-video_track_timescale", "90000", "-c:a", "aac", "-shortest", output_path]
+        subprocess.run(cmd, check=True)
+    finally:
+        if os.path.exists(tmp_video):
+            os.remove(tmp_video)
     print(f"Done photo → {output_path} ({photo_seconds}s @ {photo_dt})")
     return output_path
 
@@ -1717,6 +1818,15 @@ def get_video_size_fps(path):
     return w, h, fps
 
 
+def snap_fps(fps):
+    """Snap NTSC rates to whole numbers (29.97 -> 30, 59.94 -> 60, 23.976 -> 24)."""
+    fps = float(fps or 30.0)
+    for ntsc, whole in ((23.976, 24.0), (29.97, 30.0), (47.952, 48.0), (59.94, 60.0), (119.88, 120.0)):
+        if abs(fps - ntsc) < 0.05:
+            return whole
+    return max(1.0, round(fps, 3))
+
+
 def _prepare_clip_fade_black(src, dst, width, height, fps, fade_in, fade_out):
     """
     Normalize clip; add EXTRA freeze pads and fade through black.
@@ -1803,10 +1913,7 @@ def concat_videos(video_paths, output_path, transition_seconds=0.0):
         half = transition_seconds  # very short: all on fade out/in minimum
 
     width, height, fps = get_video_size_fps(video_paths[0])
-    if abs(fps - 29.97) < 0.05 or abs(fps - 59.94) < 0.05:
-        fps = 30.0
-    else:
-        fps = max(1.0, round(fps, 3))
+    fps = snap_fps(fps)
 
     print(f"Transition normalize: {width}x{height} @ {fps:g} fps")
     print(f"Fade through black: {transition_seconds:g}s extra per gap "
@@ -1846,13 +1953,7 @@ def concat_videos(video_paths, output_path, transition_seconds=0.0):
             if os.path.exists(list_file.name):
                 os.remove(list_file.name)
     finally:
-        for pth in prepared:
-            if os.path.exists(pth):
-                os.remove(pth)
-        try:
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 
@@ -1874,6 +1975,16 @@ def build_batch_plan(videos, photos, fit_path, records, start_time, gps_points,
         segments_json_data = load_segments_json(os.path.dirname(os.path.abspath(videos[0])))
     json_clips = (segments_json_data or {}).get("clips", {})
     json_default_factor = float((segments_json_data or {}).get("default_factor", factor) or factor)
+    # Manual fine-tune offset saved by debug_gui.py ("Offset (s)"); added on top of
+    # auto-align exactly like the GUI preview does. An explicit CLI offset wins.
+    try:
+        json_offset_s = float((segments_json_data or {}).get("offset_s", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        json_offset_s = 0.0
+    if json_offset_s and not offset_explicit:
+        print(f"segments.json offset_s: {json_offset_s:+g} s (added to video alignment)")
+    elif json_offset_s:
+        print(f"segments.json offset_s {json_offset_s:+g} s ignored: explicit offset {extra_offset:g} s given")
     ref_video = videos[0] if videos else None
     offset_hours, offset_desc = resolve_display_offset_hours(ref_video, time_mode, utc_offset)
     print(f"Batch display TZ: {offset_desc}")
@@ -1967,9 +2078,9 @@ def build_batch_plan(videos, photos, fit_path, records, start_time, gps_points,
             align = float(extra_offset)
         elif auto_align:
             auto = compute_auto_align_offset(vpath, start_time)
-            align = auto if auto is not None else 0.0
+            align = (auto if auto is not None else 0.0) + json_offset_s
         else:
-            align = float(extra_offset)
+            align = float(extra_offset) + json_offset_s
 
         v_real0 = align + video_to_real(0.0)
         v_real1 = align + video_to_real(duration)
@@ -1992,20 +2103,20 @@ def build_batch_plan(videos, photos, fit_path, records, start_time, gps_points,
         phone_vids = [v for v in video_meta if v["is_phone"]]
         cam_vids = [v for v in video_meta if not v["is_phone"]]
 
-        # Audio routing from overlapping action camera clip if keep_camera_audio
+        # Audio routing: pick the action camera clip that overlaps each phone clip
+        # the most. The exact per-slice camera range is computed when slices are built.
         if keep_camera_audio:
             for p in phone_vids:
+                best, best_ovlp = None, 0.0
                 for c in cam_vids:
-                    ovlp_start = max(p["real_start"], c["real_start"])
-                    ovlp_end = min(p["real_end"], c["real_end"])
-                    if ovlp_end - ovlp_start > 0.0:
-                        cam_t0 = c["real_to_video"](p["real_start"] - c["align"])
-                        cam_t1 = c["real_to_video"](p["real_end"] - c["align"])
-                        p["cam_audio_source"] = c["path"]
-                        p["cam_audio_t0"] = cam_t0
-                        p["cam_audio_t1"] = cam_t1
-                        print(f"Audio routing: {os.path.basename(p['orig_path'])} <- {os.path.basename(c['orig_path'])} ({cam_t0:.2f}s..{cam_t1:.2f}s)")
-                        break
+                    ovlp = min(p["real_end"], c["real_end"]) - max(p["real_start"], c["real_start"])
+                    if ovlp > best_ovlp:
+                        best, best_ovlp = c, ovlp
+                if best is not None:
+                    p["cam_match"] = best
+                    print(f"Audio routing: {os.path.basename(p['orig_path'])} <- "
+                          f"{os.path.basename(best['orig_path'])} ({best_ovlp:.2f}s overlap of "
+                          f"{p['real_end'] - p['real_start']:.2f}s)")
 
         # Carve each action-camera interval around phone intervals on FIT timeline
         carved_cam_slices = []
@@ -2061,9 +2172,7 @@ def build_batch_plan(videos, photos, fit_path, records, start_time, gps_points,
                 "real_to_video": p["real_to_video"],
                 "real_start": p["real_start"],
                 "real_end": p["real_end"],
-                "cam_audio_source": p.get("cam_audio_source"),
-                "cam_audio_t0": p.get("cam_audio_t0"),
-                "cam_audio_t1": p.get("cam_audio_t1"),
+                "cam_match": p.get("cam_match"),
             })
         base_slices.extend(carved_cam_slices)
     else:
@@ -2129,13 +2238,18 @@ def build_batch_plan(videos, photos, fit_path, records, start_time, gps_points,
                     "segments": s["segments"],
                     "sort_key": sort_key,
                 }
-                if s.get("cam_audio_source"):
-                    offset_in_phone = a - t0
-                    slice_dur = b - a
-                    cam_base_t0 = s["cam_audio_t0"]
-                    item["cam_audio_source"] = s["cam_audio_source"]
-                    item["cam_audio_t0"] = cam_base_t0 + offset_in_phone
-                    item["cam_audio_t1"] = cam_base_t0 + offset_in_phone + slice_dur
+                c = s.get("cam_match")
+                if c is not None:
+                    # Intersect this slice's FIT interval with the camera's
+                    slice_r0 = align + video_to_real(a)
+                    slice_r1 = align + video_to_real(b)
+                    o0 = max(slice_r0, c["real_start"])
+                    o1 = min(slice_r1, c["real_end"])
+                    if o1 - o0 > 0.05:
+                        item["cam_audio_source"] = c["path"]
+                        item["cam_audio_t0"] = c["real_to_video"](o0 - c["align"])
+                        item["cam_audio_t1"] = c["real_to_video"](o1 - c["align"])
+                        item["cam_audio_delay"] = o0 - slice_r0
                 plan.append(item)
 
             for p in photos_after_cut.get(cuts[i + 1], []):
@@ -2172,10 +2286,18 @@ def build_batch_plan(videos, photos, fit_path, records, start_time, gps_points,
 
 def run_batch(folder, output_path, extra_offset=0.0, step=0.20, preview=False,
               time_mode="auto", utc_offset=None, auto_align=True, offset_explicit=False,
-              factor=15.0, photo_seconds=3.0, transition_seconds=0.0, sport=None,
+              factor=15.0, photo_seconds=None, transition_seconds=0.0, sport=None,
               phone_priority=True, phone_vertical="blur",
               keep_camera_audio=False, compress_silent=False):
     fit_path, videos, photos = discover_batch(folder)
+    if photo_seconds is None:
+        # --photo-seconds not given: use the value saved by debug_gui.py, else 3 s
+        try:
+            photo_seconds = float(load_segments_json(folder).get("photo_seconds", 3.0) or 3.0)
+        except (TypeError, ValueError):
+            photo_seconds = 3.0
+        if photos:
+            print(f"Photo seconds : {photo_seconds:g}")
     records, start_time, gps_points = parse_fit(fit_path)
     sport = detect_sport(records, forced=sport, fit_path=fit_path)
     print(f"Panel sport   : {sport}")
@@ -2197,18 +2319,19 @@ def run_batch(folder, output_path, extra_offset=0.0, step=0.20, preview=False,
 
     if ref_vid:
         w, h, _ = get_effective_video_dimensions(ref_vid)
-        _, _, fps = get_video_size_fps(ref_vid)
         if w < h:
             out_w, out_h = 1920, 1080
         else:
             out_w, out_h = w, h
+        # Project fps = highest frame rate among the camera clips (phone clips
+        # only if there are no camera clips), so 60 fps footage is never halved.
+        fps_sources = sorted(set(cam_vids or all_vids))
+        fps = max(get_video_size_fps(p)[2] for p in fps_sources)
     else:
         out_w, out_h, fps = 1920, 1080, 30.0
 
-    if abs(fps - 29.97) < 0.05 or abs(fps - 59.94) < 0.05:
-        fps = 30.0
-    else:
-        fps = max(1.0, round(fps, 3))
+    fps = min(snap_fps(fps), 60.0)  # 100/120 fps footage is played back at 60
+    print(f"Project fps   : {fps:g}")
 
     if preview:
         scale = 1080.0 / float(out_h)
@@ -2253,11 +2376,13 @@ def run_batch(folder, output_path, extra_offset=0.0, step=0.20, preview=False,
                         cam_audio_source=e.get("cam_audio_source") if keep_camera_audio else None,
                         cam_audio_t0=e.get("cam_audio_t0"),
                         cam_audio_t1=e.get("cam_audio_t1"),
+                        cam_audio_delay=e.get("cam_audio_delay", 0.0),
                     )
                     slice_dur = e["t1"] - e["t0"]
                     create_overlay(
                         norm_slice, fit_path, output_path=out_clip,
                         extra_offset=extra_offset, step=step, preview=False,
+                        target_fps=fps, target_size=(out_w, out_h),
                         time_mode=time_mode, utc_offset=utc_offset,
                         auto_align=False, offset_explicit=False,
                         records=records, start_time=start_time, gps_points=gps_points,
@@ -2272,7 +2397,7 @@ def run_batch(folder, output_path, extra_offset=0.0, step=0.20, preview=False,
                     create_overlay(
                         e["path"], fit_path, output_path=out_clip,
                         extra_offset=extra_offset, step=step, preview=preview,
-                        target_fps=fps,
+                        target_fps=fps, target_size=(out_w, out_h),
                         time_mode=time_mode, utc_offset=utc_offset,
                         auto_align=False, offset_explicit=False,
                         records=records, start_time=start_time, gps_points=gps_points,
@@ -2296,13 +2421,13 @@ def run_batch(folder, output_path, extra_offset=0.0, step=0.20, preview=False,
         else:
             concat_videos(clip_outputs, output_path, transition_seconds=transition_seconds)
     finally:
-        for p in clip_outputs:
-            if os.path.exists(p):
-                os.remove(p)
-        try:
-            os.rmdir(tmp_dir)
-        except OSError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Compressed intermediates made by build_batch_plan (segments.json markers /
+        # --compress-silent) live in the system temp dir, not tmp_dir
+        for tmp_src in {e["path"] for e in plan
+                        if e["kind"] == "video_slice" and e["path"] != e["orig_path"]}:
+            if os.path.exists(tmp_src):
+                os.remove(tmp_src)
 
 
 def main():
@@ -2323,8 +2448,9 @@ def main():
     p.add_argument("--no-auto-align", dest="auto_align", action="store_false")
     p.add_argument("--factor", type=float, default=15.0,
                    help="Hyperlapse factor for silent sections (default: 15)")
-    p.add_argument("--photo-seconds", type=float, default=3.0,
-                   help="Seconds to show each photo in batch mode (default: 3)")
+    p.add_argument("--photo-seconds", type=float, default=None,
+                   help="Seconds to show each photo in batch mode "
+                        "(default: photo_seconds from segments.json if set by the debug GUI, else 3)")
     p.add_argument("--transition-seconds", type=float, default=0.0,
                    help="Fade through black between clips (extra seconds, 0=hard cut, e.g. 2)")
     p.add_argument("--sport", choices=("auto", "outdoor", "dive", "freedive", "scuba"),

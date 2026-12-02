@@ -6,7 +6,7 @@ set -e
 # 1. Check for and install missing system packages via apt-get if available
 if command -v apt-get >/dev/null 2>&1; then
   MISSING_PKGS=()
-  for pkg in ffmpeg python3-tk python3-venv libsndfile1; do
+  for pkg in ffmpeg python3-tk python3-venv; do
     if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "ok installed"; then
       MISSING_PKGS+=("$pkg")
     fi
@@ -17,7 +17,7 @@ if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
     sudo apt-get install -y "${MISSING_PKGS[@]}"
   else
-    echo "All required system packages (${MISSING_PKGS[*]:-ffmpeg, python3-tk, python3-venv, libsndfile1}) are already installed."
+    echo "All required system packages (${MISSING_PKGS[*]:-ffmpeg, python3-tk, python3-venv}) are already installed."
   fi
 else
   echo "apt-get not found; skipping system package check. Ensure ffmpeg and python3-tk are installed."
@@ -51,7 +51,7 @@ if [ -f "$SCRIPT_DIR/requirements.txt" ]; then
 elif [ -f requirements.txt ]; then
   pip install -r requirements.txt
 else
-  pip install fitparse opencv-python numpy pillow librosa soundfile
+  pip install fitparse opencv-python numpy pillow
 fi
 pip install customtkinter
 

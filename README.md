@@ -1,6 +1,6 @@
 # Workout Overlay
 
-**Version 1.2** — DJI Osmo + Phone Videos + Zepp/Amazfit FIT on Linux
+**Version 1.3.4** — DJI Osmo + Phone Videos + Zepp/Amazfit FIT on Linux
 
 Overlay Amazfit / Zepp FIT telemetry onto action-camera video and stills.  
 Built for real outings: one workout FIT, many Osmo and phone clips (with phone video priority), photos taken between or **during** clips, optional hyperlapse, batch export with transitions, outdoor and **dive** panels.
@@ -93,7 +93,7 @@ FIT files with depth samples switch to the dive panel automatically. Underwater 
 |--------|---------|---------|
 | `--batch DIR` | Process folder | — |
 | `--preview` | Render at 1080p | off (full resolution) |
-| `--photo-seconds N` | How long each still is shown | `3` |
+| `--photo-seconds N` | How long each still is shown | `photo_seconds` from `segments.json` (set in the debug GUI), else `3` |
 | `--transition-seconds N` | Fade through black between clips (extra time) | `0` (hard cut) |
 | `--factor N` | Speed assumed for **silent** sections | `15` |
 | `--sport MODE` | Panel fields: `auto`, `outdoor`, `dive`, `freedive`, `scuba` | `auto` |
@@ -122,7 +122,7 @@ When filming with both an action camera (e.g. DJI Osmo on a chest mount) and a s
 - **Normalization**: Phone videos (which are frequently Variable Frame Rate / VFR or 9:16 vertical) are normalized to the project's target resolution (16:9), CFR, SAR=1, and `yuv420p` pixel format to ensure glitch-free concatenation.
 - **`--phone-vertical blur` (default)**: Centers the sharp 9:16 phone video over a scaled, cropped, blurred, and slightly dimmed (-0.12 brightness) 16:9 background copy so the overlay HUD and minimap remain clear and legible.
 - **`--phone-vertical black`**: Centers the 9:16 phone video with black letterbox bars.
-- **`--keep-camera-audio`**: When enabled and a phone clip overlaps an action camera recording, the action camera's audio track (such as an external wireless microphone) is routed onto the phone video slice.
+- **`--keep-camera-audio`**: When enabled and a phone clip overlaps an action camera recording, the action camera's audio track (such as an external wireless microphone) is routed onto the phone video slice. The camera with the largest overlap is used; parts of the phone clip the camera did not record are silent.
 - **Audio Fades**: A 20ms (0.02s) `afade` is applied at all segment boundaries, preventing audible clicks on cuts without shifting segment durations.
 
 ## Silent 1× Hyperlapse Compression (`--compress-silent`)
@@ -189,7 +189,10 @@ pip install customtkinter   # once, in ~/dashboard-env
 
 ```text
 workout_overlay.py   # main tool
+debug_gui.py         # alignment / marker GUI (writes segments.json)
+fit_debugger.py      # dump FIT session sport, record fields, message types
 run_overlay.sh       # activates venv, forwards args
+run_debug_gui.sh     # activates venv, starts the GUI
 install_overlay.sh   # one-time setup
 requirements.txt
 LICENSE              # MIT
@@ -211,7 +214,7 @@ README.md
 
 - Official Windows/macOS support (may work; not tested)
 - Full camera-specific profiles beyond current DJI/GoPro heuristics
-- GUI
+- Full rendering GUI (the debug GUI only previews, aligns and marks)
 - Map tiles under the minimap
 - Perimeter / Mimo-style dive layout (depth graph)
 
@@ -262,3 +265,11 @@ Use `debug_gui.py` to trim long rides or dives down to a tight **2–5 minute** 
 - **Auto-VAAPI GPU Encoding (Default):** Automatically detects `/dev/dri/renderD128` (`h264_vaapi`, `-qp 26`) on AMD and Intel Linux GPUs, falling back automatically to `libx264 -preset faster` when VAAPI is unavailable.
 - **High-Quality CPU Archive Mode (`--hq`):** Pass `--hq` to force `libx264 -preset medium -crf 19`.
 - **Render Timer:** Every run prints total elapsed wall-clock time and active encoder mode at completion.
+
+## Batch output details
+
+- **Frame rate:** the project frame rate is the highest frame rate among the action-camera clips (phone clips only if there are none), with NTSC rates snapped (29.97 → 30, 59.94 → 60) and capped at 60 fps. Every clip is converted to it, so mixed 30/60 fps cameras join cleanly.
+- **Frame size:** every clip is scaled (letterboxed if the aspect ratio differs) to the project size, so cameras with different resolutions can be mixed.
+- **Clips without an audio track** (e.g. in-camera hyperlapse) are treated as fully silent, i.e. played at `--factor`.
+- **Outside the FIT recording:** video moments more than 2 s before the FIT start or after its end show `--` instead of repeating the first/last sample; the clock keeps running.
+- **`segments.json` settings from the debug GUI:** `offset_s` (the GUI's *Offset (s)* box) is added to every video's alignment unless a manual offset is given on the command line; `photo_seconds` (the *Photo (s)* box) is used unless `--photo-seconds` is given.

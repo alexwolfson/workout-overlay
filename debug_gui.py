@@ -153,6 +153,19 @@ class DebugApp(ctk.CTk):
             width=100, command=self.on_sport_change,
         )
         self.sport_menu.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(top, text="Offset (s):").pack(side="left", padx=(4, 2))
+        self.offset_var = tk.StringVar(value="0")
+        self.offset_entry = ctk.CTkEntry(top, textvariable=self.offset_var, width=60)
+        self.offset_entry.pack(side="left", padx=(0, 8))
+        self.offset_entry.bind("<Return>", lambda _e: self._on_offset_change())
+        self.offset_entry.bind("<FocusOut>", lambda _e: self._on_offset_change())
+        self.offset_entry.bind("<KeyRelease>", lambda _e: self._on_offset_change())
+        ctk.CTkLabel(top, text="Photo (s):").pack(side="left", padx=(4, 2))
+        self.photo_s_var = tk.StringVar(value="3")
+        self.photo_s_entry = ctk.CTkEntry(top, textvariable=self.photo_s_var, width=45)
+        self.photo_s_entry.pack(side="left", padx=(0, 8))
+        self.photo_s_entry.bind("<Return>", lambda _e: self._on_photo_seconds_change())
+        self.photo_s_entry.bind("<FocusOut>", lambda _e: self._on_photo_seconds_change())
         self.est_out_label = ctk.CTkLabel(
             top, text="Est. Output: --:-- (Target: 2-5m)",
             font=ctk.CTkFont(weight="bold"), padx=10, corner_radius=6,
@@ -375,6 +388,13 @@ class DebugApp(ctk.CTk):
             self._media_buttons.append((ph, b, label))
 
         self._segments_data = wo.load_segments_json(path)
+        saved_off = float((self._segments_data or {}).get("offset_s", 0.0) or 0.0)
+        self.offset_var.set(f"{saved_off:g}")
+        try:
+            saved_photo_s = float((self._segments_data or {}).get("photo_seconds", 3.0) or 3.0)
+        except (TypeError, ValueError):
+            saved_photo_s = 3.0
+        self.photo_s_var.set(f"{saved_photo_s:g}")
         self._pending_in = None
         self._recalc_est_output()
         if videos:
@@ -477,7 +497,10 @@ class DebugApp(ctk.CTk):
                 v2r, _, total = wo.build_time_map(segs)
                 self.after(0, lambda: self._apply_segments(segs, v2r, total))
             except Exception as e:
-                self.after(0, lambda: self.log(f"Segment error: {e}"))
+                # Bind the message now: Python deletes `e` when the except block ends,
+                # so a lambda referencing `e` would raise NameError when Tk runs it.
+                msg = f"Segment error: {e}"
+                self.after(0, lambda m=msg: self.log(m))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -690,7 +713,11 @@ class DebugApp(ctk.CTk):
             self.info_vars["align"].set(f"Align: {self.align_note}")
             return
 
-        real_t = self.video_to_real(file_t) + self.align_offset
+        try:
+            manual_off = float(self.offset_var.get() or 0.0) if hasattr(self, "offset_var") else 0.0
+        except ValueError:
+            manual_off = 0.0
+        real_t = self.video_to_real(file_t) + self.align_offset + manual_off
         data = wo.lookup_at_real_t(
             self.records, self.start_time, self.gps_points, real_t
         )
@@ -795,7 +822,7 @@ class DebugApp(ctk.CTk):
                 lines.append(f"phone_priority_status=PHONE [PRIORITY]{cam_note} (locked 1x)")
         if self.segments and self.video_to_real:
             fac = factor_at(self.segments, t)
-            real_t = self.video_to_real(t) + self.align_offset
+            real_t = self.video_to_real(t) + self.align_offset + float(getattr(self, 'offset_var', None).get() or 0.0)
             lines.append(f"factor_at_t={fac:g}")
             lines.append(f"real_t={real_t:.3f}")
             data = wo.lookup_at_real_t(
@@ -817,9 +844,41 @@ class DebugApp(ctk.CTk):
             return
         data = getattr(self, "_segments_data", None) or {"version": 1, "default_factor": 15.0, "clips": {}}
         data["default_factor"] = float(self.factor)
+        try:
+            data["offset_s"] = float(self.offset_var.get() or 0.0)
+        except ValueError:
+            data["offset_s"] = 0.0
+        data["photo_seconds"] = self._photo_seconds()
         out_path = Path(self.folder) / "segments.json"
         out_path.write_text(json.dumps(data, indent=2) + chr(10), encoding="utf-8")
         self.log(f"Saved {out_path.name}")
+
+    def _on_offset_change(self):
+        try:
+            val = float(self.offset_var.get() or 0.0)
+        except ValueError:
+            return
+        self._save_segments_json()
+        if self.kind == "video":
+            self.update_readout(self._current_file_t())
+        else:
+            self.update_readout(0.0)
+        self.log(f"Saved manual offset: {val:g}s")
+
+    def _photo_seconds(self) -> float:
+        """Seconds each photo is shown (same value the batch render uses)."""
+        try:
+            val = float(self.photo_s_var.get())
+            return val if val > 0 else 3.0
+        except (ValueError, AttributeError):
+            return 3.0
+
+    def _on_photo_seconds_change(self):
+        if not self.folder:
+            return
+        self._save_segments_json()
+        self._recalc_est_output()
+        self.log(f"Saved photo duration: {self._photo_seconds():g}s")
 
     def mark_in(self, mode: str = "speedup"):
         if not self.current_path or self.kind != "video":
@@ -940,7 +999,7 @@ class DebugApp(ctk.CTk):
             else:
                 total_s += vdur
 
-        total_s += len(photos) * 3.0
+        total_s += len(photos) * self._photo_seconds()
         mins, secs = divmod(int(round(total_s)), 60)
         color = "#2FA572" if 120 <= total_s <= 300 else ("#D97706" if total_s > 300 else "#4B5563")
         self.est_out_label.configure(text=f"Est. Output: {mins}m {secs:02d}s (Target: 2-5m)", fg_color=color)

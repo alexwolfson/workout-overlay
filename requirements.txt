@@ -2,5 +2,4 @@ numpy
 opencv-python
 Pillow
 fitparse
-librosa
 customtkinter
