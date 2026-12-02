@@ -44,6 +44,24 @@ except ImportError:
 
 import workout_overlay as wo
 
+
+class ScrollableFrame(ctk.CTkScrollableFrame):
+    """CTkScrollableFrame that ignores wheel events it cannot resolve.
+
+    Its bind_all wheel handler walks event.widget.master, but Tk hands over a
+    plain path string when the pointer is over a widget with no Python object
+    (e.g. an open option-menu dropdown), which raised AttributeError.
+    """
+
+    def _check_if_valid_scroll(self, widget):
+        if isinstance(widget, str):
+            try:
+                widget = self.nametowidget(widget)
+            except (KeyError, tk.TclError):
+                return False
+        return super()._check_if_valid_scroll(widget)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -209,7 +227,7 @@ class DebugApp(ctk.CTk):
         ctk.CTkLabel(left, text="Media", font=ctk.CTkFont(weight="bold")).pack(
             anchor="w", padx=8, pady=(8, 4)
         )
-        self.media_list = ctk.CTkScrollableFrame(left, width=335)
+        self.media_list = ScrollableFrame(left, width=335)
         self.media_list.pack(fill="both", expand=True, padx=4, pady=(4, 0))
         h_scroll = ctk.CTkScrollbar(
             left, orientation="horizontal", command=self.media_list._parent_canvas.xview
@@ -296,7 +314,7 @@ class DebugApp(ctk.CTk):
         ctk.CTkLabel(right, text="15× Speedup Markers", font=ctk.CTkFont(weight="bold")).pack(
             anchor="w", padx=8, pady=(8, 2)
         )
-        self.markers_frame = ctk.CTkScrollableFrame(right, height=130)
+        self.markers_frame = ScrollableFrame(right, height=130)
         self.markers_frame.pack(fill="x", padx=6, pady=(0, 4))
         ctk.CTkLabel(right, text="Segments", font=ctk.CTkFont(weight="bold")).pack(
             anchor="w", padx=8, pady=(4, 2)
